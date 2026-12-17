@@ -13,8 +13,10 @@
 // One pass over the raw bytes: a 256-entry table maps each byte to its
 // checksum value (digit 0-9, letter 10-35, either case) or -1 for anything
 // else, so no string is built per line. The body (from the fifth character)
-// is accumulated into the running remainder; the first four characters are
-// folded in at the end of the line, which is the rotation the rule asks for.
+// is accumulated into a running value reduced mod 97 only when it nears the
+// exact-integer limit; the first four characters are folded in at the end
+// of the line, which is the rotation the rule asks for. A line known to be
+// invalid is answered immediately and its remainder skipped by memchr.
 // Non-ASCII bytes are all >= 128, hence -1 in the table: a multi-byte letter
 // is never a leading A-Z letter and never matches the pattern, exactly as
 // required, and its extra bytes only keep the line invalid.
@@ -70,53 +72,77 @@ function writeXX() {
   pos += 11;
 }
 
-// Per-line state: idx = non-space characters seen, rem = body remainder,
-// v0/v1 = leading letters, d2/d3 = check digits, bad = pattern broken.
+// Per-line state: idx = non-space characters seen, rem = body value so far
+// (reduced mod 97 only when it grows large), v0/v1 = leading letters,
+// d2/d3 = check digits. Invariant while scanning a line: reaching idx >= 2
+// means both leading characters were A-Z letters, because any line whose
+// answer is already known to be invalid -- a leading character that is not
+// a letter, a letter among the check digits, a character outside
+// [A-Za-z0-9 ], or a 35th non-space character -- is answered at once and
+// the rest of the line is skipped with a native memchr for its LF. Nothing
+// later in such a line can change its answer: CC comes from the first two
+// characters alone and validity is already false. So at an LF reached by
+// scanning, the pattern holds for every character seen and idx <= 34; only
+// the length floor and the checksum remain to decide. v0/v1/d2/d3 need no
+// reset: they are rewritten before any use on each line.
 let idx = 0;
 let rem = 0;
 let v0 = 0;
 let v1 = 0;
 let d2 = 0;
 let d3 = 0;
-let bad = false;
 
 for (let i = 0; i < n; i++) {
   const b = buf[i];
   const v = T[b];
   if (v >= 0) {
     if (idx >= 4) {
-      if (v < 10) rem = (rem * 10 + v) % 97;
-      else rem = (rem * 100 + v) % 97;
+      if (idx === 34) {
+        writeInvalid(v0, v1);
+        i = buf.indexOf(10, i);
+        idx = 0; rem = 0;
+        continue;
+      }
+      // Defer the mod: rem stays an exact integer while rem * 100 + 35
+      // is below 2^53, so reducing only past 9e13 is safe and turns most
+      // per-character divisions into plain multiply-adds.
+      if (v < 10) rem = rem * 10 + v;
+      else rem = rem * 100 + v;
+      if (rem > 9e13) rem %= 97;
     } else if (idx < 2) {
-      if (v < 10) bad = true;
-      else if (idx === 0) v0 = v;
-      else v1 = v;
+      if (v < 10) {
+        writeXX();
+        i = buf.indexOf(10, i);
+        idx = 0; rem = 0;
+        continue;
+      }
+      if (idx === 0) v0 = v; else v1 = v;
     } else {
-      if (v >= 10) bad = true;
-      else if (idx === 2) d2 = v;
-      else d3 = v;
+      if (v >= 10) {
+        writeInvalid(v0, v1);
+        i = buf.indexOf(10, i);
+        idx = 0; rem = 0;
+        continue;
+      }
+      if (idx === 2) d2 = v; else d3 = v;
     }
     idx++;
   } else if (b === 10) {
-    if (idx < 2 || bad && idx < 2) {
-      writeXX();
-    } else if (!bad && idx >= 15 && idx <= 34 &&
-        (((rem * 100 + v0) * 100 + v1) * 10 + d2) * 10 + d3 === 1 ||
-        !bad && idx >= 15 && idx <= 34 &&
-        ((((rem * 100 + v0) * 100 + v1) * 10 + d2) * 10 + d3) % 97 === 1) {
-      writeValid(v0, v1);
-    } else if (idx >= 2 && v0 >= 10 && v1 >= 10 && !(bad && idx === 2)) {
-      // CC is known only when both leading characters were letters; the
-      // bad flag alone does not say where the pattern broke, so this first
-      // version re-derives it from v0/v1 (0 when never set as a letter).
+    if (idx >= 15) {
+      const r = ((((rem % 97) * 100 + v0) * 100 + v1) * 10 + d2) * 10 + d3;
+      if (r % 97 === 1) writeValid(v0, v1);
+      else writeInvalid(v0, v1);
+    } else if (idx >= 2) {
       writeInvalid(v0, v1);
     } else {
       writeXX();
     }
-    idx = 0; rem = 0; v0 = 0; v1 = 0; d2 = 0; d3 = 0; bad = false;
+    idx = 0; rem = 0;
   } else if (b !== 32) {
-    bad = true;
-    idx++;
+    if (idx < 2) writeXX();
+    else writeInvalid(v0, v1);
+    i = buf.indexOf(10, i);
+    idx = 0; rem = 0;
   }
 }
 
